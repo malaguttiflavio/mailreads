@@ -182,7 +182,7 @@ function pushNow() {
 
 // ---------------------------------------------------------------- app state
 const ui = Object.assign({ view: "queue", category: "", source: "" }, store.get(KEY.ui, {}));
-const app = { index: null, generated: null, offline: false, missing: false, error: "", search: null, loading: false };
+const app = { index: null, generated: null, offline: false, missing: false, error: "", search: null, loading: false, fetching: false };
 
 function saveUi() { store.set(KEY.ui, { view: ui.view, category: ui.category, source: ui.source }); }
 
@@ -262,9 +262,9 @@ function headerHtml() {
   return `<header class="bar"><div class="wrap">
     <div class="bar-row">
       <span class="brand">mailreads</span>
-      <span class="status" id="sync-status">${esc(app.offline ? "Offline · saved copy" : (sync.text || updated))}</span>
+      <span class="status" id="sync-status">${esc(app.fetching ? "Fetching new mail…" : app.offline ? "Offline · saved copy" : (sync.text || updated))}</span>
       <button class="icon-btn" id="b-search" type="button" aria-label="Search">${icon.search}</button>
-      <button class="icon-btn ${app.loading ? "spin" : ""}" id="b-refresh" type="button" aria-label="Refresh">${icon.refresh}</button>
+      <button class="icon-btn ${app.loading || app.fetching ? "spin" : ""}" id="b-refresh" type="button" aria-label="Fetch new issues" title="Fetch new issues">${icon.refresh}</button>
       <button class="icon-btn" id="b-settings" type="button" aria-label="Settings">${icon.gear}</button>
     </div>
     <nav class="tabs" aria-label="Views">${VIEWS.map(([k, label]) =>
@@ -323,7 +323,7 @@ function renderList() {
 }
 
 function wireHeader() {
-  $("#b-refresh").onclick = () => refresh();
+  $("#b-refresh").onclick = () => fetchNewIssues();
   $("#b-settings").onclick = openSettings;
   $("#b-search").onclick = () => { location.hash = "search"; };
   document.querySelectorAll("[data-view]").forEach((b) => b.onclick = () => { ui.view = b.dataset.view; saveUi(); render(); });
@@ -546,6 +546,54 @@ function snippetHtml(text, term) {
   return `<p class="snippet">${start ? "…" : ""}${hi}…</p>`;
 }
 
+// ------------------------------------------------- fetch new mail on demand
+const POLL_MS = 8000;
+const FETCH_TIMEOUT_MS = 6 * 60 * 1000;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function latestRunId() {
+  const r = await gh("/actions/workflows/sync.yml/runs?per_page=1").catch(() => null);
+  if (!r || !r.ok) return null;
+  const js = await r.json();
+  return (js.workflow_runs && js.workflow_runs[0] && js.workflow_runs[0].id) || 0;
+}
+
+/** Start the GitHub job that reads Gmail, wait for it, then show what arrived. */
+async function fetchNewIssues() {
+  if (!token() || app.fetching) return;
+  const before = new Set((app.index || []).map((a) => a.id));
+  const lastId = await latestRunId();
+  const res = await gh("/actions/workflows/sync.yml/dispatches", { method: "POST", body: { ref: "main" } }).catch(() => null);
+  if (!res || res.status !== 204) {
+    await refresh();
+    toast(!res ? "You're offline. Showing your saved copy."
+      : res.status === 403 || res.status === 404
+        ? "Reloaded. To fetch new mail from here, give your token Actions: Read and write."
+        : `Reloaded, but couldn't start a fetch (GitHub ${res.status}).`);
+    return;
+  }
+  app.fetching = true;
+  setSyncText("Fetching new mail…");
+  render();
+  let run = null;
+  const deadline = Date.now() + FETCH_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    await sleep(POLL_MS);
+    const r = await gh("/actions/workflows/sync.yml/runs?per_page=5").catch(() => null);
+    if (!r || !r.ok) continue;
+    const runs = (await r.json()).workflow_runs || [];
+    run = runs.find((x) => lastId === null || x.id > lastId) || null;
+    if (run && run.status === "completed") break;
+  }
+  app.fetching = false;
+  setSyncText("");
+  await refresh({ quiet: true });
+  const added = (app.index || []).filter((a) => !before.has(a.id)).length;
+  if (!run || run.status !== "completed") toast("Still working on GitHub. New issues will appear shortly.");
+  else if (run.conclusion !== "success") toast("The fetch on GitHub failed.", { label: "Details", run: () => window.open(run.html_url, "_blank", "noopener") });
+  else toast(added ? `${added} new issue${added === 1 ? "" : "s"}` : "No new issues");
+}
+
 // ------------------------------------------------------------------ sheets
 function openSheet(html) {
   const wrap = $("#sheet-wrap"), sheet = $("#sheet");
@@ -597,9 +645,8 @@ function openConnect() {
 function openSettings() {
   const updated = app.generated ? new Date(app.generated).toLocaleString() : "not yet";
   openSheet(`<h2 id="sheet-title">Settings</h2>
-    <p class="hint">Issues last updated: <b>${esc(updated)}</b>. GitHub fetches new ones every 3 hours.</p>
+    <p class="hint">Issues last updated: <b>${esc(updated)}</b>. GitHub fetches new ones every 3 hours, or right away with the ⟳ button.</p>
     <div class="row"><button class="primary" id="s-fetch" type="button">Fetch new issues now</button></div>
-    <p class="msg" id="s-fetch-msg" role="status"></p>
     <hr class="sep">
     <p class="lbl">Add a newsletter</p>
     <input type="text" id="n-title" placeholder="Name, e.g. The Diff" aria-label="Newsletter name">
@@ -618,20 +665,7 @@ function openSettings() {
     store.del(KEY.token); store.del(KEY.state); state = { version: 1, articles: {} };
     app.index = null; closeSheet(); location.hash = ""; render();
   };
-  $("#s-fetch").onclick = async () => {
-    const msg = $("#s-fetch-msg");
-    msg.textContent = "Starting…"; msg.className = "msg";
-    const res = await gh("/actions/workflows/sync.yml/dispatches", { method: "POST", body: { ref: "main" } }).catch(() => null);
-    if (res && res.status === 204) {
-      msg.textContent = "Started. New issues usually appear within 2 minutes."; msg.className = "msg ok";
-      [60, 120, 200].forEach((s) => setTimeout(() => refresh({ quiet: true }), s * 1000));
-    } else {
-      msg.className = "msg err";
-      msg.textContent = res && res.status === 403
-        ? "Your token needs Actions: Read and write for this. Edit it on GitHub, then try again."
-        : "Couldn't start it" + (res ? ` (GitHub ${res.status}).` : ". Check your connection.");
-    }
-  };
+  $("#s-fetch").onclick = () => { closeSheet(); fetchNewIssues(); };
   $("#n-add").onclick = async () => {
     const title = $("#n-title").value.trim(), addr = $("#n-addr").value.trim(), msg = $("#n-msg");
     if (!title || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(addr)) {
